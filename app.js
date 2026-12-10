@@ -32,7 +32,7 @@
   };
 
   // ---------- 状態 ----------
-  let DB = null;
+  let DB = null, EXP = null; // EXP: 公開期限(ISO文字列)
   const NOTES = new Map(), CARD = new Map(), CARDS = [], DECKS = {};
   let SUBJ = [];
   let PROF = null, P = null;
@@ -373,6 +373,7 @@
         <p class="small muted" style="margin:14px 4px;line-height:1.8">
           科目名をタップすると学習を始められます。▶で「穴埋め・選択・正誤・組み合わせ」に分けて学習できます。<br>
           学習記録はこの端末のブラウザに「${esc(curName())}」として自動保存されます(ログイン不要)。
+          ${EXP ? `<br>このサイトの公開は <b>${esc(expLabel(EXP))}</b> までです。` : ''}
         </p>
       </main>`;
     bindCommon();
@@ -787,7 +788,7 @@
         <div class="panel form">
           <div class="f"><div class="hint">「${esc(curName())}」の学習記録をすべて消して、最初からやり直します。元に戻せません。</div><div><button class="btn danger" id="wipe">学習記録をすべて消す</button></div></div>
         </div>
-        <p class="small muted" style="margin:16px 4px;line-height:1.8">問題データ: ${esc(new Date(DB.built).toLocaleDateString('ja-JP'))} 更新 ・ ${CARDS.length} 枚(${SUBJ.join('・')})</p>
+        <p class="small muted" style="margin:16px 4px;line-height:1.8">問題データ: ${esc(new Date(DB.built).toLocaleDateString('ja-JP'))} 更新 ・ ${CARDS.length} 枚(${SUBJ.join('・')})${EXP ? ` ・ 公開は ${esc(expLabel(EXP))} まで` : ''}</p>
       </main>`;
     bindCommon();
     const num = (id, min, max) => { $('#' + id).onchange = e => { const v = Math.round(+e.target.value); if (Number.isFinite(v) && v >= min && v <= max) { S[id] = v; save(); toast('保存しました'); } else { e.target.value = S[id]; toast(`${min}〜${max}の数字を入れてください`); } }; };
@@ -863,13 +864,30 @@
       default: return renderHome();
     }
   }
-  function lockScreen(msg) {
-    APP.innerHTML = `<div class="panel lock"><div style="font-size:40px">🔒</div><h1>共有リンクから開いてください</h1><p>${msg}</p></div>`;
+  function lockScreen(msg, title = '共有リンクから開いてください') {
+    APP.innerHTML = `<div class="panel lock"><div style="font-size:40px">🔒</div><h1>${title}</h1><p>${msg}</p></div>`;
   }
 
-  // 日付が変わったら・別タブで記録が変わったら描き直す
+  // ---------- 公開期限 ----------
+  const isExpired = iso => !!iso && Date.now() >= Date.parse(iso);
+  function expLabel(iso) {
+    const d = new Date(Date.parse(iso) - 1);
+    return `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日(${'日月火水木金土'[d.getDay()]})`;
+  }
+  // 期限を過ぎたら、この端末に残っている問題データ(オフライン用の保存)と鍵を消す。学習記録は残す
+  async function endPublication(iso) {
+    localStorage.removeItem(LS_KEY);
+    try { for (const k of await caches.keys()) await caches.delete(k); } catch { /* 未対応なら何もしない */ }
+    try { for (const r of await navigator.serviceWorker.getRegistrations()) await r.unregister(); } catch { /* 同上 */ }
+    lockScreen(`このサイトの公開は ${esc(expLabel(iso))} で終了しました。<br>この端末に保存されていた問題データは削除しました。`, '公開期間は終了しました');
+  }
+
+  // 日付が変わったら・別タブで記録が変わったら描き直す。公開期限を過ぎたら閉じる
   let lastDay = dayOf(Date.now());
-  setInterval(() => { const d = dayOf(Date.now()); if (d !== lastDay) { lastDay = d; if (VIEW.v !== 'study') render(); } }, 60000);
+  setInterval(() => {
+    if (DB && isExpired(EXP)) { DB = null; SES = null; closeModal(); endPublication(EXP); return; }
+    const d = dayOf(Date.now()); if (d !== lastDay) { lastDay = d; if (VIEW.v !== 'study') render(); }
+  }, 30000);
   addEventListener('storage', e => {
     if (!PROF || !e.key) return;
     if (e.key === LS_PROG(PROF.cur) || e.key === LS_PROFILES) {
@@ -888,13 +906,17 @@
     const fromHash = keyFromHash();
     const k = fromHash || localStorage.getItem(LS_KEY);
     if (!k) { lockScreen('このサイトは、共有されたリンク(URLの最後に「#k=…」が付いたもの)からだけ開けます。'); return; }
-    try { indexData(await decryptData(k)); }
+    let db;
+    try { db = await decryptData(k); }
     catch (e) {
       console.error(e);
       if (fromHash) localStorage.removeItem(LS_KEY);
       lockScreen(e.message === 'data' ? '問題データを読み込めませんでした。通信状態を確認して、もう一度開いてください。' : 'リンクが正しくないか、古いリンクです。最新の共有リンクから開き直してください。');
       return;
     }
+    EXP = db.expires || null;
+    if (isExpired(EXP)) { await endPublication(EXP); return; }
+    indexData(db);
     localStorage.setItem(LS_KEY, k);
     if (location.hostname === 'localhost') window.__seiho = { NOTES, CARDS, cardHtml, gather, schedule, previewLabel, dayOf, P: () => P };
     history.replaceState(VIEW, '', location.href);
